@@ -6,8 +6,12 @@ import sys
 
 from . import data, metrics
 from .benchmark import run_benchmark
+from .dispatch import (render_board, render_drill,
+                       verification_summary, verify_sealed_package)
 from .labeler import label_dataset
 from .model import fit_least_squares
+from .sealed import (render_acceptance_gate, run_acceptance_gate,
+                     run_verification_benchmark)
 from .trainer import (DEFAULT_LR, DEFAULT_STEPS,
                       run_centralized, run_two_seat)
 
@@ -61,6 +65,12 @@ def run_all(dataset=None, batch_size=None, max_steps=DEFAULT_STEPS,
     edge = metrics.cap_edge_kw(cap_seg)
     cap_cmp = metrics.cap_edge_comparison(labels["cap_temperature"], cap_seg, edge, label_model)
 
+    # Dispatch-curtailment event verification desk on the 48 sealed samples:
+    # mixed-batch inference vs single-station reference, shuffle invariance and
+    # the difference-formula reverse reconciliation.
+    sealed_verification = verify_sealed_package(label_model)
+    dispatch_report = verification_summary(sealed_verification)
+
     report = {
         "seed": seed,
         "train_points_total": len(train),
@@ -93,6 +103,7 @@ def run_all(dataset=None, batch_size=None, max_steps=DEFAULT_STEPS,
             "change_after_half_batch": dataset["cap_temperature_change_index"] > len(cap_seg) / 2.0,
             **cap_cmp,
         },
+        "dispatch_verification": dispatch_report,
     }
     return report, dataset, central_model, seat_model, label_model
 
@@ -105,19 +116,50 @@ def main(argv=None):
     ap.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     ap.add_argument("--lr", type=float, default=DEFAULT_LR)
     ap.add_argument("--bench", action="store_true", help="run throughput benchmark")
+    ap.add_argument("--verify-bench", action="store_true",
+                    help="run the 4-core / 800k-period batch verification timing")
+    ap.add_argument("--acceptance", action="store_true",
+                    help="run the full feature acceptance gate (sealed 48 + "
+                         "equivalence/reconcile + 800k perf) and exit non-zero on failure")
+    ap.add_argument("--case", default=None, metavar="CASE_ID",
+                    help="drill into one sealed event 件号, e.g. SEAL-001")
     ap.add_argument("--json", action="store_true", help="emit the report as JSON")
     args = ap.parse_args(argv)
 
-    report, *_ = run_all(batch_size=args.batch_size, max_steps=args.steps,
-                         lr=args.lr, seed=args.seed)
+    if args.acceptance:
+        gate = run_acceptance_gate()
+        if args.json:
+            print(json.dumps(gate, indent=2, ensure_ascii=False))
+        else:
+            print(render_acceptance_gate(gate))
+        return 0 if gate["all_pass"] else 1
+
+    report, dataset, _central, _seat, label_model = run_all(
+        batch_size=args.batch_size, max_steps=args.steps,
+        lr=args.lr, seed=args.seed)
     if args.bench:
         report["throughput"] = run_benchmark()
+    if args.verify_bench:
+        report["verification_throughput"] = run_verification_benchmark()
 
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         _print_human(report)
+        if args.case:
+            _print_case_drill(args.case, label_model)
     return 0
+
+
+def _print_case_drill(case_id, model):
+    from .sealed import build_sealed_package
+    package = build_sealed_package()
+    case = next((c for c in package["cases"] if c["case_id"] == case_id), None)
+    if case is None:
+        print("\n未找到封样件号 %s（封样共 %d 件，ID 形如 SEAL-001）"
+              % (case_id, package["count"]))
+        return
+    print("\n" + render_drill(case, model))
 
 
 def _print_human(report):
@@ -155,6 +197,18 @@ def _print_human(report):
     print("  published energy (evidence-aware): %.4f kW-samples" % cap["published_energy_aware_kw"])
     print("  published energy (naive observed): %.4f kW-samples" % cap["published_energy_naive_kw"])
     print("  recovered headroom: %.4f kW-samples" % cap["recovered_headroom_kw"])
+
+    dv = report.get("dispatch_verification")
+    if dv is not None:
+        print("\n" + render_board(dv))
+
+    vt = report.get("verification_throughput")
+    if vt is not None:
+        print("\n批量核查性能（%d 核，%d 时段）: %.3f s（红线 <= %.2f s）-> %s"
+              % (vt["workers"], vt["periods_checked"], vt["elapsed_s"],
+                 vt["limit_s"], "OK" if vt["meets_performance_line"] else "FAIL"))
+        print("  throughput: %.0f periods/s" % vt["periods_per_sec"])
+
     if "throughput" in report:
         t = report["throughput"]
         print("\nthroughput (2 cores): %.0f valid points/s (target >= %d) -> %s"

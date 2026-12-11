@@ -6,10 +6,12 @@
 ## 快速开始
 
 ```bash
-python3 -m inverter_workbench.cli          # 打印人类可读报告
+python3 -m inverter_workbench.cli          # 打印人类可读报告（含限发核查台）
 python3 -m inverter_workbench.cli --json   # 机器可读 JSON
 python3 -m inverter_workbench.cli --bench  # 附带 2 核吞吐基准
-python3 -m unittest discover -s tests -v   # 测试（21 项）
+python3 -m inverter_workbench.cli --acceptance   # 限发核查全量验收闸门（含 80 万时段性能）
+python3 -m inverter_workbench.cli --case SEAL-001  # 钻取单起封样事件：同屏证据 + 功率曲线
+python3 -m unittest discover -s tests -v   # 测试（51 项）
 ```
 
 ## 数据集（`inverter_workbench/data.py`）
@@ -55,3 +57,67 @@ python3 -m unittest discover -s tests -v   # 测试（21 项）
 
 2 核基准：每个「有效时间点」都确实通过过滤并参与一次梯度计算与更新。
 目标 ≥ 9000 有效点/秒；本机实测约 ~2.4M 点/秒。
+
+## 限发事件核查台（`inverter_workbench/dispatch.py` + `sealed.py`）
+
+值班员沿功率曲线上的异常平顶下钻，在同一屏上对照三类证据：
+**调度通知**（通知编号、限发值、时间窗覆盖）、**设备额定上限**
+（`rated_capacity_kw`）、**实际发电量**（平顶电平、平坦度、逐时段实测），
+并由收敛最小二乘拟合的**未限发功率模型**给出反事实出力。
+
+判定规则（`adjudicate`，证据不闭合一律降级）：
+
+- `dispatch_curtailment`（调度限发，进入补偿申领通道）：存在覆盖整窗
+  （覆盖 ≥ 80%）且电站一致的调度通知；实测平顶与通知限发值吻合
+  （≤ 0.05 kW）；通知限发值才是低于设备额定的绑定上限；模型平均差额
+  ≥ 0.03 kW 且预测高于通知值。
+- `pending_review`（先标待查）：有通知但证据冲突——窗口覆盖不足、平顶不
+  跟踪通知值、通知上限高于设备额定、平顶其实贴设备额定、或模型看不出
+  实质性限发差额。`claimable_energy_kwh` 记 0，公式参考电量留档。
+- `natural_saturation` / `natural_plateau`（坚决拦截）：**根本没有下发
+  通知**的自然平顶——贴设备额定的逆变器自身饱和，或云影拉低辐照的自然
+  平顶——永不进入限发补偿通道。
+
+补偿电量使用统一差额公式（kWh）：
+
+```
+E_claim = dt_hours * Σ_t max(0, P_unclipped(t) − P_observed(t))
+```
+
+### 48 次封样校验包（`tests/fixtures/sealed_package_48.json`）
+
+固定种子 `20261211` 生成、与代码构建结果逐字节一致的 48 件封样
+（`build_sealed_package`）：20 件证据闭合的调度限发、12 件无通知的设备
+额定自然饱和、10 件无通知的云影自然平顶、6 件有通知但证据不闭合的待查
+（覆盖/限值错配/无模型差额/电站错配各有分支）。封样清单内含标准答案
+`manifest.expected`，测试逐件核对判定与资格。
+
+### 批次混合与顺序不变性
+
+`verify_cases` 把带通知窗口与自然饱和窗口拍平成**同一个无状态推理批次**
+（模型逐时段独立打分），再按件号、按窗口时间序归组差额台账。因此：
+
+- 混合批次每件事件的估算电量与 `review_case` 单站推理**逐位相同**
+  （验收红线 ≤ 0.03 kWh，实测差为 0）；
+- 用固定种子打乱电站/件号排列（含整站块重排）后，每件电量差仍为 0，
+  够格件号集合完全一致；
+- `reverse_recompute` 仅用差额台账、按差额公式反推合格件号列表，与批次
+  上报的 `eligible_case_ids` **同序、逐件严丝合缝**（能量最大差 0）。
+
+### 批量性能线
+
+`run_verification_benchmark` 用 4 个 fork worker 对 800,000 个时段做完整
+模型打分 + 逐件差额归约（负载构建与模型拟合在计时外，与
+`benchmark.py` 同惯例）。验收线：4 核 ≤ 1.4 s；本机实测约 0.27–0.44 s
+（~2.2–3.0M 时段/s）。
+
+一键验收：
+
+```bash
+python3 -m inverter_workbench.cli --acceptance     # 8 项闸门，全过退出码 0
+python3 -m inverter_workbench.cli --verify-bench   # 只跑 80 万时段性能
+python3 -m inverter_workbench.cli --case SEAL-009  # 钻取单件：同屏证据 + ASCII 曲线
+```
+
+对应测试见 `tests/test_dispatch_review.py`（30 项），随
+`python3 -m unittest discover -s tests` 一起运行（共 51 项）。
